@@ -6,9 +6,6 @@
 #include <thread>
 #include <utility>
 
-
-#include <iostream>
-
 namespace pulse
 {
 
@@ -19,7 +16,7 @@ Status Inbox::push(const Sample& item, Policy policy, Deadline until)
     std::unique_lock<std::mutex> lock(mutex_);
     switch (info_.state)
     {
-    case State::Open:
+    case State::Open: {
         if (info_.size >= capacity) {
             switch (policy)
             {
@@ -42,6 +39,7 @@ Status Inbox::push(const Sample& item, Policy policy, Deadline until)
                     case State::Draining:
                         info_.waiting_push--;
                         return Status::Closed;
+                    case State::Open: break;
                     }
                     if (info_.size >= capacity)
                         continue;
@@ -55,20 +53,21 @@ Status Inbox::push(const Sample& item, Policy policy, Deadline until)
                 info_.waiting_push--;
                 return Status::Timeout;
             }
-        } else {
-            data_[(first_+info_.size++)%capacity] = item;
-            info_.peak = std::max(info_.size, info_.peak);
-            info_.inserted++;
-            lock.unlock();
-            readable_.notify_all();
-            return Status::Ok;
         }
+        data_[(first_+info_.size++)%capacity] = item;
+        info_.peak = std::max(info_.size, info_.peak);
+        info_.inserted++;
+        lock.unlock();
+        readable_.notify_all();
+        return Status::Ok;
+        
+    }
     case State::Draining:
         return Status::Closed;
     case State::Aborted:
-        return Status::Aborted;
+        break;
     }
-    
+    return Status::Aborted;
 }
 
 Status Inbox::pop(Sample& out, Deadline until)
@@ -77,7 +76,7 @@ Status Inbox::pop(Sample& out, Deadline until)
     std::unique_lock<std::mutex> lock(mutex_);
     switch (info_.state)
     {
-    case State::Open:
+    case State::Open: {
         if (info_.size) {
             out = data_[first_];
             first_ = (first_+1)%capacity;
@@ -107,10 +106,13 @@ Status Inbox::pop(Sample& out, Deadline until)
             case State::Draining:
                 info_.waiting_pop--;
                 return Status::Closed;
+            case State::Open:
+                break;
             }
         } while (readable_.wait_until(lock, until) != std::cv_status::timeout);
         info_.waiting_pop--;
         return Status::Timeout;
+    }
     case State::Draining:
         if (info_.size) {
             out = data_[first_];
@@ -121,8 +123,9 @@ Status Inbox::pop(Sample& out, Deadline until)
         } else
             return Status::Closed;
     case State::Aborted:
-        return Status::Aborted;
+        break;
     }
+    return Status::Aborted;
 }
 
 void Inbox::close()
@@ -171,7 +174,6 @@ Result Processor::process(const Sample& item, Us now)
     };
     // PULSE_TODO();
     auto index = static_cast<int>(item.source);
-    std::cout << "[Debug] : " << item.value << ", " << index << '\n';
     if (index < 0 || index > 2)
         return { Verdict::BadSource, std::nullopt };
     auto &track = tracks_[index];
@@ -187,7 +189,7 @@ Result Processor::process(const Sample& item, Us now)
     if (track.seen) { 
         if (delta == 0)
             return { Verdict::Duplicate, std::nullopt };
-        if (delta >= 1<<31)
+        if (delta >= 1U<<31)
             return { Verdict::Reordered, std::nullopt };
         if (track.last_time >= item.captured)
             return { Verdict::ClockRegression, std::nullopt };
@@ -288,31 +290,108 @@ Totals Meters::snapshot() const
 }
 
 // Step 4 | Producer and consumer lifetimes
-Report Pipeline::run([[maybe_unused]] const Feeds& feeds,
-                     [[maybe_unused]] const ReadClock& now,
-                     [[maybe_unused]] const Sink& sink)
+Report Pipeline::run(const Feeds& feeds, const ReadClock& now, const Sink& sink)
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    if (!(now && sink))
+        throw std::invalid_argument("");
+    for (auto feed: feeds) {
+        if (!(feed.next && feed.wait_us >= -1 && feed.wait_us <= 1000000)) 
+            throw std::invalid_argument("");
+    }
+    if (started_.exchange(true))
+        throw std::logic_error("");
+    if (stop_) {
+        return {inventory(), totals()};
+    }
+    std::exception_ptr e_ptr;
+    std::vector<std::thread> threads;
+    std::mutex thread_mutex_;
+    Processor p;
+    try {
+        for (const auto& feed: feeds) {
+            threads.push_back(std::thread([&]() {
+                try {
+                    for (;;) {
+                        if (stop_) break;
+                        auto data = feed.next();
+                        if (stop_) break;
+                        if (!data.has_value()) break;
+
+                        auto time = Deadline::max();
+                        if (feed.wait_us != -1) time = Clock::now() + std::chrono::microseconds(feed.wait_us);
+                        auto status = inbox_.push(*data, feed.policy, time);
+                        meters_.pushed(status);
+                        if (status == Status::Closed || status == Status::Aborted) break;
+                    }
+                    remaining_.fetch_add(-1);
+                    if (remaining_.load() == 0) {
+                        inbox_.close();
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(thread_mutex_);
+                    if (!e_ptr) e_ptr = std::current_exception();
+                    remaining_.fetch_add(-1);
+                    cancel();
+                }
+            }));
+        }
+
+        threads.push_back(std::thread([&]() {
+            try {
+                for (;;) {
+                    Sample data;
+                    auto status = inbox_.pop(data);
+                    if (status == Status::Closed || status == Status::Aborted) break;
+                    auto n = now();
+                    auto result = p.process(data, n);
+                    meters_.processed(result);
+                    if (result.verdict == Verdict::Accepted) {
+                        sink(*result.reading);
+                    }
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(thread_mutex_);
+                if (!e_ptr) e_ptr = std::current_exception();
+                cancel();
+            }
+        }));
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(thread_mutex_);
+        if (!e_ptr) e_ptr = std::current_exception(); 
+        cancel();
+    }
+    for (auto& thread: threads) {
+        if(thread.joinable()) thread.join();
+    }
+    if (e_ptr) std::rethrow_exception(e_ptr);
+
+    return {inventory(), totals()};
 }
 
 void Pipeline::cancel()
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    stop_.exchange(true);
+    inbox_.abort();
 }
 
 bool Pipeline::cancelled() const
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    return stop_;
 }
 
 Inventory Pipeline::inventory() const
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    return inbox_.inventory();
 }
 
 Totals Pipeline::totals() const
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    return meters_.snapshot();
 }
 
 #if defined(PULSE_ADVANCED)
