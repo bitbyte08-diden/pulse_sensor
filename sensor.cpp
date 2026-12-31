@@ -252,17 +252,39 @@ Result Processor::process(const Sample& item, Us now)
 // Step 3 | Atomic counters and peak age
 void Meters::pushed(Status status)
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    pushes_[static_cast<std::size_t>(status)].fetch_add(1);
 }
 
 void Meters::processed(const Result& result)
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    results_[static_cast<std::size_t>(result.verdict)].fetch_add(1);
+    if (auto reading = result.reading; reading.has_value()) {
+        auto max_age = max_age_.load();
+        while(max_age_.compare_exchange_weak(max_age, std::max(max_age, reading->age))) {
+            if (max_age == std::max(max_age, reading->age)) break;
+        }
+        missing_.fetch_add(reading->missing);
+        near_.fetch_add(reading->near);
+    }
 }
 
 Totals Meters::snapshot() const
 {
-    PULSE_TODO();
+    // PULSE_TODO();
+    Totals t;
+    for (std::size_t i = 0; i < 6; i++) {
+        t.pushes[i] = pushes_[i].load();
+    }
+    for (std::size_t i = 0; i < 8; i++) {
+        t.results[i] = results_[i].load();
+    }
+    t.near_samples = near_.load();
+    t.max_age = max_age_.load();
+    t.missing = missing_.load();
+    
+    return t;
 }
 
 // Step 4 | Producer and consumer lifetimes
